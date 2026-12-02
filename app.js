@@ -239,30 +239,6 @@ function editFund(index=null){
 }
 function editExpense(fi,ei=null){if(!admin())return;const f=data.funds[fi],r=ei===null?{}:f.entries[ei];editor(ei===null?'연구비 지출 입력':'연구비 지출 수정',`<p>${esc(f.title)}</p>`+field('date','지출일 *',r.date||new Date().toLocaleDateString('sv-SE'),'date','required')+`<label>비목 <select name="budgetLineId">${fundLineSelect(f,r.budgetLineId||'')}</select></label>`+field('description','사용 내역 *',r.description,'text','required maxlength="1000"')+field('amount','지출 금액 *',r.amount,'number','required min="1" max="1000000000000" step="1"')+field('note','비고',r.note),(v,next)=>{v.amount=Number(v.amount);v.description=v.description.trim();if(!v.description||!Number.isSafeInteger(v.amount)||v.amount<=0)throw Error('사용 내역과 양의 정수 금액을 입력해주세요.');const entries=next.funds[fi].entries||=[];const entry={...v,id:r.id||crypto.randomUUID()};if(ei===null)entries.push(entry);else entries[ei]=entry;},false,ei===null?null:(next)=>{next.funds[fi].entries.splice(ei,1);},{removeLabel:'지출 삭제',removeConfirm:'이 지출을 삭제하고 잔액에 반영할까요?'});}
 
-function editConferenceRow(index,tr){
- if(!canEditResearch()||busy||document.querySelector('[data-inline-editor]'))return;
- const r=data.conferences[index];tr.dataset.inlineEditor='true';
- const input=(key,label,type='text',extra='')=>`<input data-key="${key}" aria-label="${label}" type="${type}" value="${esc(r[key])}" ${extra} style="width:100%;min-width:${type==='date'?'155':'110'}px;padding:7px">`;
- const area=(key,label)=>`<textarea data-key="${key}" aria-label="${label}" rows="4" style="width:100%;min-width:160px;padding:7px">${esc(r[key])}</textarea>`;
- tr.innerHTML=[input('date','발표일','date','min="1900-01-01" max="2200-12-31"')+`<button type="button" class="secondary" data-calendar style="white-space:nowrap;margin-top:6px">달력 열기</button>`,input('presenter','발표자','text','required maxlength="300"'),area('conference','학회명'),conferenceScopeField(r,true),`<label>지역<input data-key="city" aria-label="지역 (국내의 경우 도시, 국제의 경우 나라 입력)" value="${esc(conferenceCity(r))}" maxlength="500" style="width:100%;min-width:110px;padding:7px"><small style="display:block;white-space:normal;margin-top:6px">(국내의 경우 도시, 국제의 경우 나라 입력)</small></label>`,input('venue','장소','text','maxlength="1000"'),area('title','발표 제목'),`<select data-key="kind" aria-label="발표 유형">${['구두','포스터','미기재'].map(k=>`<option ${r.kind===k?'selected':''}>${k}</option>`).join('')}</select>`,area('note','비고'),'<div style="display:grid;gap:8px;min-width:72px"><button class="primary" data-save>저장</button><button class="secondary" data-cancel>취소</button></div><p role="status" style="min-width:100px"></p>'].map(v=>`<td>${v}</td>`).join('');
-
- // Keep the edited row stable while sorting, searching and navigation are locked.
- const locked=[...document.querySelectorAll('#tabs button,#filters input,#filters select,#filters button,#addConference,[data-conf],#csv')].filter(el=>!el.disabled);locked.forEach(el=>el.disabled=true);
- const unlock=()=>locked.forEach(el=>el.disabled=false),warn=e=>{e.preventDefault();e.returnValue='';};window.addEventListener('beforeunload',warn);
- const close=()=>{unlock();window.removeEventListener('beforeunload',warn);render();};
- tr.querySelector('[data-cancel]').onclick=close;
- const date=tr.querySelector('[data-key="date"]'),calendar=()=>{date.focus();try{date.showPicker?.();}catch{}};tr.querySelector('[data-calendar]').onclick=calendar;date.onclick=()=>{try{date.showPicker?.();}catch{}};
- tr.querySelector('[data-save]').onclick=async()=>{
-  if(busy)return;const controls=[...tr.querySelectorAll('[data-key]')];if(controls.some(el=>!el.reportValidity()))return;
-  const values=Object.fromEntries(controls.map(el=>[el.dataset.key,el.value]));values.presenter=values.presenter.trim();values.conference=values.conference.trim();const status=tr.querySelector('[role=status]');if(!values.presenter||!values.conference){status.textContent='발표자와 학회명을 입력해주세요.';return;}
-  if(r.date&&!values.date){status.textContent='발표일을 선택해주세요.';return;}
-  const next=structuredClone(data);next.conferences[index]={...r,...values,year:values.date?Number(values.date.slice(0,4)):r.year,manual:true,locationEdited:true};
-  busy=true;tr.querySelectorAll('input,textarea,select,button').forEach(el=>el.disabled=true);status.textContent='저장 중…';
-  try{if(studentPreview)throw Error('미리보기에서는 저장하지 않습니다.');if(!offline)await put('/api/data',{data:next});data=next;years();$('year').value='all';$('query').value='';close();const notice=document.createElement('p');notice.className='note';notice.setAttribute('role','status');notice.textContent=offline?'검토 화면에만 반영했습니다.':'발표 내역을 저장했습니다.';$('panel').prepend(notice);}catch(e){status.textContent=e.message;tr.querySelectorAll('input,textarea,select,button').forEach(el=>el.disabled=false);}finally{busy=false;}
- };
- tr.querySelector('[data-key="presenter"]').focus();
-}
-
 async function saveFundChange(next,message){
  busy=true;const controls=[...document.querySelectorAll('#panel button,#panel select,#tabs button')];controls.forEach(el=>el.disabled=true);
  try{if(!offline)await put('/api/data',{data:next});data=next;render();$('fundStatus').textContent=message+(offline?' (검토 화면에만 반영)':'');return true;}catch(e){if($('fundStatus'))$('fundStatus').textContent=e.message;return false;}finally{busy=false;controls.forEach(el=>el.disabled=false);}
@@ -280,7 +256,6 @@ function paperCorresponding(r){return typeof r.correspondingAuthor==='string'?en
 function paperSci(r){return r.sci==='Y'?'SCI':r.sci==='N'?'해당사항없음':r.sci||'';}
 function paperCoauthors(r){if(typeof r.coauthors==='string')return englishAuthorText(r.coauthors);const excluded=new Set((paperFirst(r)+','+paperCorresponding(r)).split(/[,;]/).map(searchKey));return (r.authorList||[]).filter(a=>!a.first&&!a.equalContribution&&!a.corresponding&&!excluded.has(searchKey(a.name))).map(a=>a.name).join(', ');}
 function paperLocation(r){return [r.volume?'Vol. '+r.volume:'',r.issue?'No. '+r.issue:'',r.pages?'pp. '+r.pages:'',r.articleNumber||''].filter(Boolean).join(' · ');}
-function paperCitation(r){return paperLocation(r)?[r.journal,paperLocation(r),`(${r.year})`].filter(Boolean).join(', '):r.citation||r.journal||'미기재';}
 function validPaperDate(s){if(!s)return true;if(!/^\d{4}(-\d{2}(-\d{2})?)?$/.test(s)||Number(s.slice(0,4))<1900||Number(s.slice(0,4))>2200)return false;const full=s.length===4?s+'-01-01':s.length===7?s+'-01':s;return Number.isFinite(Date.parse(full))&&new Date(full).toISOString().slice(0,10)===full;}
 function paperAuthorCount(r){if(r.authorCount!==undefined)return r.authorCount;if(r.authorList?.length)return r.authorList.length;return Number.isInteger(r.authors)&&r.authors>0?r.authors:null;}
 function nextPaperNumber(){return data.papers.reduce((max,p)=>Math.max(max,paperArchiveNumber(p)),0)+1;}
@@ -440,8 +415,6 @@ async function setStudentPreview(enabled,email=''){
  }catch(e){if(sequence===studentPreviewSequence)alert(e.message);}
 }
 
-const studentResearchFields={papers:['title','year','journal','firstAuthor','correspondingAuthor','coauthors','volume','issue','pages','articleNumber','issueDate','onlineDate','doi','publicationUrl','sci','authorCount'],conferences:['date','year','presenter','coauthors','conference','scope','city','venue','title','kind','note']};
-function researchChanges(before,after){const changes=[];for(const type of ['papers','conferences']){for(const old of before[type])if(!after[type].some(r=>r.id===old.id))throw Error('학생은 연구 기록을 삭제할 수 없습니다.');for(const r of after[type]){const old=before[type].find(p=>p.id===r.id);if(old&&JSON.stringify(old)===JSON.stringify(r))continue;const values=Object.fromEntries(studentResearchFields[type].filter(k=>r[k]!==undefined).map(k=>[k,r[k]]));changes.push({type,id:r.id,action:old?'edit':'add',values});}}return changes;}
 
 function preferenceStatus(message,error=false){let el=$('preferenceStatus');if(!error){el?.remove();return;}if(!el){el=document.createElement('div');el.id='preferenceStatus';el.setAttribute('role','status');document.querySelector('.foot').before(el);}el.className=error?'note warning':'muted';el.textContent=message;if(error){const b=document.createElement('button');b.className='secondary';b.textContent='다시 저장';b.onclick=savePreferences;el.append(' ',b);}}
 function savePreferences(){if(offline||studentPreview)return;const snapshot=structuredClone(preferences);prefQueue=prefQueue.catch(()=>{}).then(async()=>{const res=await fetch('/api/preferences',{method:'PUT',headers:{'Content-Type':'application/json','X-Lab-Request':'1'},body:JSON.stringify(snapshot)});const result=await res.json();if(!res.ok)throw Error(result.error);if(version===result.previousVersion)version=result.version;preferenceStatus('개인 설정 저장됨');}).catch(e=>preferenceStatus('개인 설정 저장 실패: '+e.message,true));}

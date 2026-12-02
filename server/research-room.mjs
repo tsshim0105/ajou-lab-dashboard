@@ -313,10 +313,3 @@ export function researchWorkStream(run,heartbeatMs=10000){
  },cancel(){closed=true;clearInterval(timer);}});
  return new Response(stream,{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'private, no-store, no-transform','Vary':'Cookie','X-Content-Type-Options':'nosniff','X-Accel-Buffering':'no'}});
 }
-
-// Monday 00:00 through next Monday 00:00, Asia/Seoul, independent of server timezone.
-export function meetingWeekRange(now=new Date()){
- const kst=new Date(Number(now)+9*3600000),day=(kst.getUTCDay()+6)%7;
- const start=Date.UTC(kst.getUTCFullYear(),kst.getUTCMonth(),kst.getUTCDate()-day)-9*3600000;
- return {start:new Date(start).toISOString(),end:new Date(start+7*86400000).toISOString()};
-}

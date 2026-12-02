@@ -84,7 +84,7 @@ let a=vals.reduce((a,v)=>Math.min(a,v),Infinity),b=vals.reduce((a,v)=>Math.max(a
    for(const [a,b,scale,project,side,labels,format] of [[xa,xb,s.xScale,x,'bottom',!cat,xf.format],[dual?x2a:xa,dual?x2b:xb,s.xScale,dual?x2:x,'top',dual&&!cat2,x2f.format],[ya,yb,s.yScale,y,'left',true,fmt],[dual?y2a:ya,dual?y2b:yb,s.yScale,dual?y2:y,'right',dual,fmt]]){
     if((side==='bottom'&&cat)||(side==='top'&&(dual?cat2:cat)))continue;
     for(const {v,major} of tickValues(a,b,scale)){const pos=project(v),len=major?6:3.5,horizontal=side==='bottom'||side==='top';if(major&&s.grid&&(side==='bottom'||side==='left'))out+=horizontal?line(pos,T,pos,T+ph,'#e5e7eb'):line(L,pos,L+pw,pos,'#e5e7eb');
-     if(side==='bottom'||side==='left')ticks+=`<g class="plot-${major?'major':'minor'}-ticks" data-side="${side}">`+(side==='bottom'?line(pos,T+ph,pos,T+ph-len,'#111',2):side==='top'?line(pos,T,pos,T+len,'#111',2):side==='left'?line(L,pos,L+len,pos,'#111',2):line(L+pw,pos,L+pw-len,pos,'#111',2))+'</g>';
+     if(side==='bottom'||side==='left')ticks+=`<g class="plot-${major?'major':'minor'}-ticks" data-side="${side}">`+(side==='bottom'?line(pos,T+ph,pos,T+ph-len,'#111',2):line(L,pos,L+len,pos,'#111',2))+'</g>';
      if(major&&labels){const label=scale==='log'?logLabel(v):format(v);out+=side==='bottom'?text(pos,T+ph+F+5,label):side==='top'?text(pos,T-7,label):side==='left'?text(L-6,pos+F*.35,label,'end'):text(L+pw+6,pos+F*.35,label,'start');}
     }
    }
