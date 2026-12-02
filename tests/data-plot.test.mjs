@@ -9,13 +9,13 @@ test('invalid input is rejected rather than silently coerced',()=>{for(const x o
 test('dimensions, line width, series style and safe labels exported',()=>{const r=p.parse('X\tA\n0\t1\n1\t2');const s=p.svg(r,{...p.defaults,width:1000,height:600,line:4,title:'<script>',series:[{color:'#dc2626',shape:'square'}]});assert.match(s,/<rect class="plot-axis-frame"[^>]+width="1000" height="600"/);assert.match(s,/stroke-width="4"/);assert.match(s,/#dc2626/);assert.match(s,/&lt;script&gt;/);assert.doesNotMatch(s,/<script>/);});
 test('reject invalid ranges and sizes',()=>{const r=p.parse('0\t1\n1\t2');assert.throws(()=>p.svg(r,{...p.defaults,xmin:2,xmax:1}));assert.throws(()=>p.normalize({width:0}));});
 test('approved student navigation exposes data generation in the requested order while payroll stays private',()=>{const app=readFileSync(new URL('../app.js',import.meta.url),'utf8'),menu=app.match(/const menu=([^\n]+);/)[1],filter=app.match(/const allowed=(menu.filter[^\n]+);/)[1];for(const isAdmin of [false,true]){const nav=vm.runInNewContext('const menu='+menu+';'+filter,{admin:()=>isAdmin,canManageHomepage:()=>false});const keys=Array.from(nav,v=>v[0]);assert.deepEqual(keys.slice(3,9),['dataPlot','reagents','papers','conferences','meetingInfo','funds']);assert.equal(keys.includes('payroll'),isAdmin);}assert.match(src,/if\(!user\?\.email&&!user\?\.id\)return/);assert.match(app,/!\['home','groupMeetings','researchRooms','dataPlot'/);});
-test('closed frame with inward major and minor ticks on four sides',()=>{
+test('closed frame with inward major and minor ticks on bottom and left only',()=>{
  const s=p.svg(p.parse('0\t1\n1\t2'),p.defaults);
  assert.match(s,/<rect class="plot-axis-frame"/);
  const groups=[...s.matchAll(/<g class="plot-(major|minor)-ticks">(.*?)<\/g>/g)];
  assert.equal(groups.filter(g=>g[1]==='major').length,6);
  assert.equal(groups.filter(g=>g[1]==='minor').length,20);
- for(const [,kind,content] of groups){const lines=[...content.matchAll(/x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"/g)].map(m=>m.slice(1).map(Number));assert.equal(lines.length,4);assert.ok(lines[0][3]<lines[0][1]);assert.ok(lines[1][3]>lines[1][1]);assert.ok(lines[2][2]>lines[2][0]);assert.ok(lines[3][2]<lines[3][0]);assert.equal(lines[0][1]-lines[0][3],kind==='major'?6:3.5);}
+ for(const [,kind,content] of groups){const lines=[...content.matchAll(/x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"/g)].map(m=>m.slice(1).map(Number));assert.equal(lines.length,2);assert.ok(lines[0][3]<lines[0][1]);assert.ok(lines[1][2]>lines[1][0]);assert.equal(lines[0][1]-lines[0][3],kind==='major'?6:3.5);}
 });
 test('square default and CSP-compatible PNG conversion',()=>{assert.equal(p.defaults.width,p.defaults.height);assert.match(src,/const url=await dataURL\(new Blob\(\[snapshot\]/);assert.match(src,/action:'export',name,base64/);assert.match(src,/document.body.append\(a\)/);});
 test('axis and legend fonts are independent; plot box dimensions never shrink',()=>{
@@ -114,3 +114,17 @@ test('axis title positions preserve canvas proportions and rotation for all axes
 });
 
 test('three directional triangle markers support filled and hollow in data and legend',()=>{for(const shape of ['triangleDown','triangleLeft','triangleRight'])for(const fill of ['fill','hollow']){const svg=p.svg(p.parse('1\t2\n2\t3'),{type:'scatter',series:[{shape,fill,color:'#123456'}]});assert.equal((svg.match(/<polygon /g)||[]).length,3);assert.match(svg,new RegExp('fill="'+(fill==='hollow'?'#ffffff':'#123456')+'" stroke="#123456"'));}});
+
+test('axis title and tick fonts are separate and legacy formats retain their size',()=>{
+ assert.equal(p.normalize({font:36}).tickFont,36);
+ const s=p.svg(p.parse('1\t2\n2\t3'),{font:40,tickFont:12});
+ assert.match(s,/font-family="Arial,sans-serif" font-size="12"/);
+ assert.match(s,/<text font-size="40" text-anchor="middle">X<\/text>/);
+ assert.throws(()=>p.normalize({tickFont:0}));
+});
+test('log ticks omit top and right while secondary labels remain',()=>{
+ const s=p.svg({names:['X','A','X2','B'],x2Index:2,data:[[1,2,3,4],[10,20,30,40]]},{xScale:'log',yScale:'log'});
+ assert.doesNotMatch(s,/data-side="(?:top|right)"/);
+ assert.match(s,/plot-secondary-axes/);
+ assert.match(s,/data-side="bottom"/);assert.match(s,/data-side="left"/);
+});

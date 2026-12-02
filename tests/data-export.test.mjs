@@ -35,3 +35,12 @@ test('QTI hollow symbols preserve white interiors and colored outlines',()=>{con
 test('QTI preserves the three directional triangle symbols',()=>{const P=vm.runInContext('DataPlot',ctx);for(const [shape,style] of [['triangleDown',5],['triangleLeft',7],['triangleRight',8]])assert.match(E.qti(P.parse('1\t2\n2\t3'),{type:'scatter',series:[{shape,fill:'hollow'}]}),new RegExp('<symbol style="'+style+'"[^>]*brc="#ffffff"'));});
 
 test('QTI native symbol IDs never use None for visible symbols; minor lengths are integers',()=>{const P=vm.runInContext('DataPlot',ctx);for(const [shape,id] of [['circle',1],['square',2],['diamond',3],['triangle',4],['triangleDown',5],['triangleLeft',7],['triangleRight',8],['cross',10]]){const q=E.qti(P.parse('1\t2\n2\t3'),{type:'scatter',xScale:'log',yScale:'log',series:[{shape}]});assert.match(q,new RegExp('<symbol style="'+id+'"'));for(const tick of q.matchAll(/<ticks [^>]*minl="([^"]+)"/g))assert.equal(tick[1],'4');}});
+
+test('QTI keeps frame axes but disables top/right ticks and separates title/label fonts',()=>{
+ const P=vm.runInContext('DataPlot',ctx),q=E.qti(P.parse('1\t2\n2\t3'),{font:40,tickFont:12});
+ for(const [,id,body] of q.matchAll(/<axis id="(\d)"[^>]*>(.*?)<\/axis>/g)){
+  assert.match(body,new RegExp('<ticks maj="'+(['1','3'].includes(id)?0:3)+'"'));
+  assert.match(body,/<title [^>]*font="Arial,-1,40,/);
+  if(['0','2'].includes(id))assert.match(body,/<labels [^>]*font="Arial,-1,12,/);
+ }
+});
