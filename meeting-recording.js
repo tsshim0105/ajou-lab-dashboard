@@ -179,11 +179,13 @@ function mrRenameSpeaker(clickedSpeaker){
  const keys=[...new Set([...s.segments].filter(x=>x.text.trim()).sort((a,b)=>a.start-b.start).map(x=>x.speaker))];if(!keys.length)return;
  if(s.voiceEnrollment){
   const source=keys.includes(clickedSpeaker)?clickedSpeaker:keys.find(k=>k.startsWith('speaker-unmatched'))||keys[0];
-  rrDialog('화자 확인','<p>선택한 발언 묶음을 실제 참여자에게 연결합니다. 다른 화자의 이름·역할은 유지됩니다.</p><label>발언 묶음<select name="speaker">'+keys.map(k=>'<option value="'+esc(k)+'" '+(k===source?'selected':'')+'>'+esc((s.speakers?.[k]||'미확인')+' — '+s.segments.find(x=>x.speaker===k&&x.text.trim()).text.slice(0,100))+'</option>').join('')+'</select></label><label>실제 참여자<select name="participant" required><option value="">선택해주세요</option>'+(s.voiceParticipants||[]).map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+' · '+(p.role==='professor'?'교수님':'학생')+'</option>').join('')+'</select></label>',async b=>{
+  rrDialog('화자 확인','<p>선택한 발언 묶음을 실제 참여자에게 연결합니다. 다른 화자의 이름·역할은 유지됩니다. 확인한 발언 중 혼자 말한 5~8초 음성을 인식 자료로 추가합니다. 최초 등록 음성은 유지하고 추가 음성은 최근 3개까지 보관합니다.</p><label>발언 묶음<select name="speaker">'+keys.map(k=>'<option value="'+esc(k)+'" '+(k===source?'selected':'')+'>'+esc((s.speakers?.[k]||'미확인')+' — '+s.segments.find(x=>x.speaker===k&&x.text.trim()).text.slice(0,100))+'</option>').join('')+'</select></label><label>실제 참여자<select name="participant" required><option value="">선택해주세요</option>'+(s.voiceParticipants||[]).map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+' · '+(p.role==='professor'?'교수님':'학생')+'</option>').join('')+'</select></label>',async b=>{
    if(m.active||m.processing||m.converting||m.discarding||m.session?.id!==s.id)throw Error('회의 처리 종료 후 다시 열어주세요.');
    await mrSync();if(m.dirty)throw Error('회의 저장을 먼저 완료해주세요.');
    const result=await researchFetch('recording-speaker-roles',{id:s.id,version:m.version,speaker:b.speaker,participant:b.participant});m.session=result;m.version=result.version;
-   await mrLocal(mrDraftKey(),{session:result,version:result.version});await mrLoadHistory();m.message='선택한 화자를 연결했습니다. 기존 요약은 다시 생성하면 반영됩니다.';mrPaintTranscript();
+   await mrLocal(mrDraftKey(),{session:result,version:result.version});await mrLoadHistory();
+   let sampleMessage;try{sampleMessage=await mrSaveConfirmedVoice(result,b.participant);}catch(error){sampleMessage='추가 음성은 저장하지 못했습니다: '+error.message;}
+   m.message='선택한 화자를 연결했습니다. '+sampleMessage+' 기존 요약은 다시 생성하면 반영됩니다.';mrPaintTranscript();mrPaint();
   });return;
  }
  const current=keys.find(k=>s.speakers?.[k]?.includes('교수님'))||keys[0];
@@ -354,10 +356,26 @@ async function mrKnowledge(){
 }
 
 function mrVoiceScript(name){return '안녕하세요. 저는 '+(String(name||'').trim()||'[이름]')+'입니다. 오늘 연구 결과와 다음 실험 계획을 설명하겠습니다.';}
-async function mrPrepareVoice(file){
- if(!file?.size||file.size>12000000)throw Error('12MB 이하의 음성 파일을 선택해주세요.');
+async function mrSaveConfirmedVoice(session,participant){
+ const ids=session.confirmedVoice?.participant===participant?session.confirmedVoice.segmentIds:[];
+ const choices=session.segments.filter(s=>ids.includes(s.id)&&s.speaker==='voice-'+participant&&s.end-s.start>=5&&!session.segments.some(o=>o.id!==s.id&&o.speaker!==s.speaker&&o.start<Math.min(s.end,s.start+8)&&o.end>s.start)).sort((a,b)=>(b.end-b.start)-(a.end-a.start));
+ const parts=session.audioParts?.length?session.audioParts:[{start:0,end:session.duration,first:0,count:session.audioCount,mime:session.mime}];
+ const segment=choices.find(s=>parts.some(p=>p.start<=s.start&&p.end>=Math.min(s.end,s.start+8)));
+ if(!segment)return '추가 보관할 5초 이상의 단독 발언이 없습니다.';
+ const end=Math.min(segment.end,segment.start+8),part=parts.find(p=>p.start<=segment.start&&p.end>=end),blobs=[];let size=0;
+ for(let index=part.first;index<part.first+part.count;index++){
+  const response=await fetch(previewURL('/api/ai/recording-audio?id='+encodeURIComponent(session.id)+'&index='+index));if(!response.ok)throw Error('회의 원본 음성이 없거나 보관 기간이 지났습니다.');
+  const blob=await response.blob();size+=blob.size;if(size>50000000)throw Error('음성 구간이 너무 큽니다.');blobs.push(blob);
+ }
+ const prepared=await mrPrepareVoice(new Blob(blobs,{type:part.mime||session.mime}),{start:segment.start-part.start,end:end-part.start});
+ const saved=await researchFetch('recording-voice-sample',{id:session.id,participant,segmentId:segment.id,base64:prepared.base64});
+ return saved.duplicate?'이미 보관한 회의 음성입니다.':'회의 음성을 추가했습니다 ('+saved.sampleCount+'/3개).';
+}
+async function mrPrepareVoice(file,range){
+ if(!file?.size||file.size>(range?50000000:12000000))throw Error('12MB 이하의 음성 파일을 선택해주세요.');
  const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)throw Error('이 브라우저에서는 파일을 변환할 수 없습니다. 최신 Chrome 또는 Safari를 사용해주세요.');
  const ctx=new Audio();let decoded;try{decoded=await ctx.decodeAudioData(await file.arrayBuffer());}catch{throw Error('음성을 읽을 수 없습니다. M4A, MP3 또는 WAV 파일을 선택해주세요.');}finally{await ctx.close();}
+ if(range){if(range.start<0||range.end>decoded.duration+.1||range.end<=range.start)throw Error('녹음 구간의 시간이 맞지 않습니다.');const start=Math.floor(range.start*decoded.sampleRate),end=Math.min(decoded.length,Math.floor(range.end*decoded.sampleRate)),channels=Array.from({length:decoded.numberOfChannels},(_,i)=>decoded.getChannelData(i).slice(start,end)),sampleRate=decoded.sampleRate;decoded={duration:(end-start)/sampleRate,numberOfChannels:channels.length,sampleRate,getChannelData:i=>channels[i]};}
  if(decoded.duration<2||decoded.duration>10)throw Error('현재 '+decoded.duration.toFixed(1)+'초입니다. 2~10초 파일로 준비해주세요. 권장 길이는 5~8초입니다.');
  const length=Math.floor(decoded.duration*16000),bytes=new Uint8Array(44+length*2),v=new DataView(bytes.buffer),str=(at,s)=>{for(let i=0;i<s.length;i++)bytes[at+i]=s.charCodeAt(i);};
  str(0,'RIFF');v.setUint32(4,bytes.length-8,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,length*2,true);
@@ -383,7 +401,7 @@ async function mrCaptureVoice(onTick){
 
 async function mrVoices(){
  if(!admin())return;const {voices}=await researchFetch('recording-voices');let prepared=null,objectURL=null,preparing=false,capture=null,closed=false;
- const d=rrDialog('음성 등록 · 교수님 전용',`<p>참여자별 목소리를 등록합니다. 회의 시작 시 호명한 이름과 연결하여 화자 구분에 참고합니다.</p><label>이름<input name="name" required maxlength="40" placeholder="예: 박준하" autocomplete="off"></label><label>역할<select name="role"><option value="student">학생</option><option value="professor">교수님</option></select></label><section class="mr-voice-script"><strong>이 문장을 평소 말투로 읽어주세요</strong><p data-voice-script>${esc(mrVoiceScript(''))}</p><small>혼자 말하기 · 권장 5~8초 / 허용 2~10초 · 실제 회의 마이크와 거리로 녹음</small></section><div class="mr-voice-record"><button type="button" class="primary" data-voice-record>● 바로 녹음하기</button><button type="button" class="secondary" data-voice-stop disabled>녹음 끝내기</button><span data-voice-timer aria-live="off">00:00 / 00:08</span></div><audio data-voice-preview controls hidden></audio><p data-voice-length role="status">녹음하기를 누르고 위 문장을 읽어주세요. 8초 후 자동으로 끝납니다.</p><p class="muted">등록 음성은 다음 회의에도 사용하도록 별도 보관합니다. 화자 분석 시 OpenAI에 전달되며, 아래에서 삭제할 수 있습니다. 가장 최근 녹음일(한국시간)의 완료된 회의 원본은 재분석을 위해 보관합니다.</p><details open><summary>등록된 음성 ${voices.length}명</summary><div class="mr-voice-list">${voices.map(p=>`<article><div><strong>${esc(p.name)}</strong> <span>${p.role==='professor'?'교수님':'학생'} · ${p.duration.toFixed(1)}초</span><button type="button" class="secondary" data-voice-delete="${esc(p.id)}">삭제</button></div><audio controls preload="none" src="${esc(previewURL('/api/ai/recording-voice-audio?id='+encodeURIComponent(p.id)))}"></audio></article>`).join('')||'<p>아직 등록된 음성이 없습니다.</p>'}</div></details>`,async v=>{
+ const d=rrDialog('음성 등록 · 교수님 전용',`<p>참여자별 목소리를 등록합니다. 회의 시작 시 호명한 이름과 연결하여 화자 구분에 참고합니다.</p><label>이름<input name="name" required maxlength="40" placeholder="예: 박준하" autocomplete="off"></label><label>역할<select name="role"><option value="student">학생</option><option value="professor">교수님</option></select></label><section class="mr-voice-script"><strong>이 문장을 평소 말투로 읽어주세요</strong><p data-voice-script>${esc(mrVoiceScript(''))}</p><small>혼자 말하기 · 권장 5~8초 / 허용 2~10초 · 실제 회의 마이크와 거리로 녹음</small></section><div class="mr-voice-record"><button type="button" class="primary" data-voice-record>● 바로 녹음하기</button><button type="button" class="secondary" data-voice-stop disabled>녹음 끝내기</button><span data-voice-timer aria-live="off">00:00 / 00:08</span></div><audio data-voice-preview controls hidden></audio><p data-voice-length role="status">녹음하기를 누르고 위 문장을 읽어주세요. 8초 후 자동으로 끝납니다.</p><p class="muted">최초 등록 음성과 화자 확인한 회의 음성 최대 3개를 별도 보관합니다. 추가 음성은 오래된 순으로 교체하며 최초 음성은 유지합니다. 화자 분석 시 OpenAI에 전달되며, 아래에서 삭제할 수 있습니다. 가장 최근 녹음일(한국시간)의 완료된 회의 원본은 재분석을 위해 보관합니다.</p><details open><summary>등록된 음성 ${voices.length}명</summary><div class="mr-voice-list">${voices.map(p=>`<article><div><strong>${esc(p.name)}</strong> <span>${p.role==='professor'?'교수님':'학생'} · ${p.duration.toFixed(1)}초 · 회의 음성 ${(p.samples||[]).length}/3개</span><button type="button" class="secondary" data-voice-delete="${esc(p.id)}">삭제</button></div><audio controls preload="none" src="${esc(previewURL('/api/ai/recording-voice-audio?id='+encodeURIComponent(p.id)))}"></audio></article>`).join('')||'<p>아직 등록된 음성이 없습니다.</p>'}</div></details>`,async v=>{
   if(preparing||capture||!prepared)throw Error('먼저 녹음한 뒤 재생해서 확인하고 등록해주세요.');await researchFetch('recording-voice-save',{id:crypto.randomUUID(),name:v.name,role:v.role,base64:prepared.base64});meetingRecorder.message='음성을 등록했습니다. 다음 회의 시작 후 첫 8초 안에 참여자 이름을 말씀해주세요.';
  },'음성 등록');
  d.querySelector('[name=name]').oninput=e=>d.querySelector('[data-voice-script]').textContent=mrVoiceScript(e.target.value);

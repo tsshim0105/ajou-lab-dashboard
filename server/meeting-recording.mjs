@@ -110,22 +110,25 @@ export async function meetingRecordingRequest(req,env,actor,helpers={}){
  }
  if(action==='recording-work')return processMeetingQueueItem(req,env,actor,helpers,current,read,reply);
  if(action==='recording-clean-audio'){await purgeMeetingAudio(env,current);return reply(await read(id));}
+ if(action==='recording-voice-sample')return reply(await saveConfirmedMeetingVoice(env,current,b));
  if(action==='recording-speaker-roles'){
   if(['queued','working'].includes(current.processing?.status))throw mrFail('회의 처리 완료 후 수정해주세요.',409);
   if(!['ended','interrupted'].includes(current.status))throw mrFail('회의 종료 후 교수님을 변경할 수 있습니다.',409);
   if(b.version!==current.version)throw mrFail('회의 기록이 변경되었습니다. 다시 열어주세요.',409);
   const source=b.speaker||b.professor;
   if(typeof source!=='string'||!current.segments.some(x=>x.speaker===source&&x.text.trim()))throw mrFail('확인할 발언을 선택해주세요.');
-  let segments=current.segments,speakers;
+  let segments=current.segments,speakers,confirmedVoice=null;
   if(current.voiceEnrollment){
    const candidates=current.voiceParticipants||[],professors=candidates.filter(p=>p.role==='professor');
    const target=b.participant?candidates.find(p=>p.id===b.participant):professors.length===1?professors[0]:null;
    if(!target)throw mrFail('이 회의에서 선택한 참여자를 지정해주세요.');
+   confirmedVoice={participant:target.id,segmentIds:segments.filter(s=>s.speaker===source).map(s=>s.id),at:new Date().toISOString()};
    segments=segments.map(s=>s.speaker===source?{...s,speaker:'voice-'+target.id}:s);
    speakers=meetingVoiceLabels(candidates,segments);
   }else speakers=meetingSpeakerRoles(segments,b.professor);
-  if(JSON.stringify(speakers)===JSON.stringify(current.speakers)&&JSON.stringify(segments)===JSON.stringify(current.segments))return reply(current);
-  const next={...current,segments,speakers,summaryProgress:{},summaryEpoch:(current.summaryEpoch||0)+1,summary:Object.fromEntries(Object.entries(current.summary||{}).map(([k,v])=>[k,{...v,rolesChanged:true}]))};delete next.version;
+  if(!confirmedVoice&&JSON.stringify(speakers)===JSON.stringify(current.speakers)&&JSON.stringify(segments)===JSON.stringify(current.segments))return reply(current);
+  const changed=JSON.stringify(speakers)!==JSON.stringify(current.speakers)||JSON.stringify(segments)!==JSON.stringify(current.segments);
+  const next={...current,segments,speakers,...(confirmedVoice?{confirmedVoice}:{}),...(changed?{summaryProgress:{},summaryEpoch:(current.summaryEpoch||0)+1,summary:Object.fromEntries(Object.entries(current.summary||{}).map(([k,v])=>[k,{...v,rolesChanged:true}]))}:{})};delete next.version;
   const result=await db.prepare("UPDATE research_records SET payload=?,version=version+1 WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM research_jobs WHERE topic=? AND status IN ('pending','uncertain'))").bind(JSON.stringify(next),key,b.version,key).run();
   if(!result.meta?.changes)throw mrFail('전사·요약 처리 중이거나 기록이 변경되었습니다. 처리 후 다시 시도해주세요.',409);
   return reply(await read(id));
@@ -375,12 +378,62 @@ async function mrVoiceRequest(req,env,action,url,reply){
  }
  if(action==='recording-voice-delete'){
   const busy=await db.prepare("SELECT r.id FROM research_records r,json_each(r.payload,'$.voiceCatalog') v WHERE r.id LIKE 'recording:%' AND json_extract(v.value,'$.id')=? AND json_extract(r.payload,'$.status')!='cancelled' AND COALESCE(json_extract(r.payload,'$.transcription.status'),'')!='completed' LIMIT 1").bind(id).first();if(busy)throw mrFail('진행 중인 회의가 참고하는 음성입니다. 전사 완료 후 삭제해주세요.',409);
-  await db.prepare('DELETE FROM research_records WHERE id=? AND version=?').bind(key,b.version).run();if(!await db.prepare('SELECT id FROM research_records WHERE id=?').bind(key).first())await env.BUCKET?.delete('meeting-voices/'+id+'.wav');else throw mrFail('등록 정보가 변경되었습니다.',409);return reply({ok:true});
+  const removed=await db.prepare('SELECT payload FROM research_records WHERE id=?').bind(key).first();
+  await db.prepare('DELETE FROM research_records WHERE id=? AND version=?').bind(key,b.version).run();if(!await db.prepare('SELECT id FROM research_records WHERE id=?').bind(key).first()){await env.BUCKET?.delete('meeting-voices/'+id+'.wav');for(const sample of (removed?JSON.parse(removed.payload).samples||[]:[]))await env.BUCKET?.delete(sample.key);}else throw mrFail('등록 정보가 변경되었습니다.',409);return reply({ok:true});
  }
  throw mrFail('지원하지 않는 음성 작업입니다.',404);
 }
-async function meetingVoiceReferences(env,participants){
- const out=[];for(const [i,p] of participants.entries()){const o=await env.BUCKET?.get('meeting-voices/'+mrId(p.id)+'.wav');if(!o)throw mrFail('등록 음성을 찾을 수 없습니다. 참여자 음성을 확인해주세요.',409);const bytes=new Uint8Array(await o.arrayBuffer());let binary='';for(let at=0;at<bytes.length;at+=8192)binary+=String.fromCharCode(...bytes.subarray(at,at+8192));out.push({name:'voice'+i,data:'data:audio/wav;base64,'+btoa(binary),participant:p});}return out;
+// Keep the original immutable. Only an owner-confirmed, isolated meeting turn can add a sample.
+export function confirmedVoiceRange(current,participant,segmentId){
+ const confirmation=current.confirmedVoice;
+ if(!confirmation||confirmation.participant!==participant||!confirmation.segmentIds.includes(segmentId))throw mrFail('먼저 해당 발언의 실제 참여자를 확인해주세요.',409);
+ const segment=current.segments.find(s=>s.id===segmentId&&s.speaker==='voice-'+participant);
+ if(!segment||segment.end-segment.start<5)throw mrFail('혼자 말한 5초 이상의 발언이 필요합니다.');
+ const start=segment.start,end=Math.min(segment.end,start+8);
+ if(current.segments.some(s=>s.id!==segmentId&&s.speaker!==segment.speaker&&s.start<end&&s.end>start))throw mrFail('다른 화자와 겹친 발언은 등록할 수 없습니다.');
+ return {start,end};
+}
+export function meetingVoiceSampleQuality(bytes){
+ const duration=validateVoiceWav(bytes);if(duration<5)throw mrFail('회의 참조 음성은 5~10초가 필요합니다.');
+ const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);let clipped=0,active=0,frames=0;
+ for(let at=44;at<bytes.length;at+=640){let energy=0,count=0;for(let i=at;i<Math.min(at+640,bytes.length);i+=2){const value=v.getInt16(i,true)/32768;energy+=value*value;count++;if(Math.abs(value)>.98)clipped++;}if(Math.sqrt(energy/count)>.005)active++;frames++;}
+ if(clipped/((bytes.length-44)/2)>.01||active/frames<.5)throw mrFail('무음이 많거나 소리가 찌그러진 구간입니다. 다른 발언을 선택해주세요.');
+ return duration;
+}
+async function saveConfirmedMeetingVoice(env,current,b){
+ if(!['ended','interrupted'].includes(current.status)||['queued','working'].includes(current.processing?.status))throw mrFail('회의 처리가 끝난 뒤 확인해주세요.',409);
+ const participant=mrId(b.participant),range=confirmedVoiceRange(current,participant,b.segmentId);
+ if(!current.voiceParticipants?.some(p=>p.id===participant))throw mrFail('선택한 참여자가 아닙니다.');
+ const key='voice:'+participant,row=await env.DB.prepare('SELECT payload,version FROM research_records WHERE id=?').bind(key).first();if(!row)throw mrFail('최초 등록 음성을 찾을 수 없습니다.',404);
+ const profile=JSON.parse(row.payload),samples=profile.samples||[];
+ const source=current.id+':'+b.segmentId;
+ if(samples.some(s=>s.source===source))return {ok:true,sampleCount:samples.length,duplicate:true};
+ if(typeof b.base64!=='string'||b.base64.length>430000||!/^[A-Za-z0-9+/]*={0,2}$/.test(b.base64))throw mrFail('음성 파일을 확인해주세요.');
+ const bytes=Uint8Array.from(atob(b.base64),c=>c.charCodeAt(0)),duration=meetingVoiceSampleQuality(bytes);
+ if(Math.abs(duration-(range.end-range.start))>.1)throw mrFail('확인한 발언의 길이와 음성이 다릅니다.');
+ if(!env.BUCKET)throw mrFail('음성 저장소가 연결되지 않았습니다.',503);
+ const sample={id:crypto.randomUUID(),source,duration,created:new Date().toISOString()};sample.key='meeting-voices/'+participant+'/samples/'+sample.id+'.wav';
+ await env.BUCKET.put(sample.key,bytes,{httpMetadata:{contentType:'audio/wav'}});
+ const retained=[...samples,sample].slice(-3);
+ try{const saved=await env.DB.prepare('UPDATE research_records SET payload=?,version=version+1 WHERE id=? AND version=? AND EXISTS(SELECT 1 FROM research_records WHERE id=? AND version=?)').bind(JSON.stringify({...profile,samples:retained}),key,row.version,'recording:'+current.id,current.version).run();if(!saved.meta?.changes)throw mrFail('등록 음성이 변경되었습니다. 다시 확인해주세요.',409);}catch(error){await env.BUCKET.delete(sample.key);throw error;}
+ for(const old of samples.filter(s=>!retained.includes(s)))await env.BUCKET.delete(old.key);
+ return {ok:true,sampleCount:retained.length};
+}
+export function combineMeetingVoiceReferences(buffers){
+ // One identity per API reference; sample each recording equally within the 10-second limit.
+ if(buffers.length===1)return buffers[0];
+ const budget=Math.floor(160000/buffers.length),pieces=buffers.map(bytes=>{validateVoiceWav(bytes);const frames=Math.min(budget,(bytes.length-44)/2),offset=44+Math.floor(((bytes.length-44)/2-frames)/2)*2;return bytes.slice(offset,offset+frames*2);});
+ const size=pieces.reduce((n,p)=>n+p.length,0),out=new Uint8Array(44+size);out.set(buffers[0].subarray(0,44));const view=new DataView(out.buffer);view.setUint32(4,out.length-8,true);view.setUint32(40,size,true);let offset=44;for(const piece of pieces){out.set(piece,offset);offset+=piece.length;}return out;
+}
+export async function meetingVoiceReferences(env,participants){
+ const out=[];
+ for(const [i,p] of participants.entries()){
+  const original=await env.BUCKET?.get('meeting-voices/'+mrId(p.id)+'.wav');if(!original)throw mrFail('등록 음성을 찾을 수 없습니다. 참여자 음성을 확인해주세요.',409);
+  const buffers=[new Uint8Array(await original.arrayBuffer())];
+  const row=await env.DB.prepare('SELECT payload FROM research_records WHERE id=?').bind('voice:'+p.id).first();
+  for(const sample of (row?JSON.parse(row.payload).samples||[]:[]).slice(-3)){const object=await env.BUCKET.get(sample.key);if(object){const bytes=new Uint8Array(await object.arrayBuffer());try{validateVoiceWav(bytes);buffers.push(bytes);}catch{/* An unavailable supplementary sample never discards the original. */}}}
+  const bytes=combineMeetingVoiceReferences(buffers);let binary='';for(let at=0;at<bytes.length;at+=8192)binary+=String.fromCharCode(...bytes.subarray(at,at+8192));out.push({name:'voice'+i,data:'data:audio/wav;base64,'+btoa(binary),participant:p});
+ }return out;
 }
 export function labelKnownMeetingSegments(data,participants,part,partIndex){
  // Provider cluster IDs are local to one audio chunk, not stable across chunks.

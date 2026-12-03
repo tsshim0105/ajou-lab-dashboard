@@ -455,3 +455,57 @@ test('only selected references including professor are sent, never the full regi
  globalThis.fetch=async(url,options)=>{if(url.includes('/models/'))return Response.json({});assert.deepEqual(options.body.getAll('known_speaker_names[]'),['voice0','voice1']);assert.equal(options.body.getAll('known_speaker_references[]').length,2);return Response.json({segments:[{speaker:'voice0',start:0,end:5,text:'교수 발언'},{speaker:'voice1',start:6,end:8,text:'학생 발언'},{speaker:'voice2',start:9,end:10,text:'후보 외 이름'}]});};
  try{const r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);const m=await r.json();assert.equal(m.voiceParticipants.length,2);assert.equal(m.segments[0].speaker,'voice-'+voices[0].id);assert.equal(m.segments[2].speaker,'speaker-unmatched-0-1');}finally{globalThis.fetch=old;}
 });
+
+import {confirmedVoiceRange,meetingVoiceSampleQuality,combineMeetingVoiceReferences,meetingVoiceReferences} from '../server/meeting-recording.mjs';
+test('confirmed meeting samples keep original plus three, deduplicate and apply equally to professor and students',async()=>{
+ const f=fixture();await registerVoices(f);const deleted=[];f.env.BUCKET.delete=async key=>{deleted.push(key);};
+ for(const person of voices.slice(0,2)){
+  await create(f);
+  const original=new Uint8Array(await (await f.env.BUCKET.get('meeting-voices/'+person.id+'.wav')).arrayBuffer());
+  let latest;
+  for(let n=0;n<4;n++){
+   const recording={id,status:'ended',duration:12,markers:[markers[0]],segments:[{id:'confirmed-'+n,start:1,end:9,text:'confirmed speech',speaker:'speaker-unmatched-0-1'}],voiceEnrollment:true,voiceParticipants:[person],speakers:{},summary:{}};
+   f.sql.prepare('UPDATE research_records SET payload=?,version=version+1 WHERE id=?').run(JSON.stringify(recording),'recording:'+id);
+   const current=await(await f.call('recording-detail?id='+id)).json();
+   const correction=await f.call('recording-speaker-roles',{id,version:current.version,speaker:'speaker-unmatched-0-1',participant:person.id});assert.equal(correction.status,200);
+   const body={id,participant:person.id,segmentId:'confirmed-'+n,base64:Buffer.from(voiceWav(8)).toString('base64')};
+   assert.equal((await f.call('recording-voice-sample',body,STUDENT)).status,403);
+   const result=await f.call('recording-voice-sample',body);assert.equal(result.status,200,await result.clone().text());assert.equal((await result.json()).sampleCount,Math.min(n+1,3));
+   const duplicate=await(await f.call('recording-voice-sample',body)).json();assert.equal(duplicate.duplicate,true);
+   latest=JSON.parse(f.sql.prepare('SELECT payload FROM research_records WHERE id=?').get('voice:'+person.id).payload);
+  }
+  assert.equal(latest.samples.length,3);assert.ok(!latest.samples.some(s=>s.source.endsWith(':confirmed-0')));
+  assert.deepEqual(new Uint8Array(await(await f.env.BUCKET.get('meeting-voices/'+person.id+'.wav')).arrayBuffer()),original);
+  const refs=await meetingVoiceReferences(f.env,[person]);assert.equal(refs.length,1);assert.equal(refs[0].name,'voice0');const combined=new Uint8Array(Buffer.from(refs[0].data.split(',')[1],'base64'));assert.ok(validateVoiceWav(combined)<=10);assert.ok(combined.length>original.length);
+ }
+ assert.equal(deleted.length,2);assert.ok(deleted.every(k=>k.includes('/samples/')));
+});
+test('meeting sample evidence rejects unconfirmed, overlapping and short turns; quality rejects clipping and silence',()=>{
+ const person=voices[0].id,s={confirmedVoice:{participant:person,segmentIds:['one']},segments:[{id:'one',start:1,end:9,speaker:'voice-'+person}]};
+ assert.deepEqual(confirmedVoiceRange(s,person,'one'),{start:1,end:9});assert.throws(()=>confirmedVoiceRange(s,voices[1].id,'one'));assert.throws(()=>confirmedVoiceRange(s,person,'missing'));
+ assert.throws(()=>confirmedVoiceRange({...s,segments:[...s.segments,{id:'two',start:3,end:5,speaker:'voice-other'}]},person,'one'));
+ assert.throws(()=>confirmedVoiceRange({...s,segments:[{...s.segments[0],end:3}]},person,'one'));
+ assert.equal(meetingVoiceSampleQuality(voiceWav(8)),8);assert.throws(()=>meetingVoiceSampleQuality(voiceWav(3)));
+ const silent=voiceWav(8);silent.fill(0,44);assert.throws(()=>meetingVoiceSampleQuality(silent));
+ const clipped=voiceWav(8),v=new DataView(clipped.buffer);for(let i=44;i<clipped.length;i+=2)v.setInt16(i,32767,true);assert.throws(()=>meetingVoiceSampleQuality(clipped));
+});
+test('combined reference includes original and each supplement within API duration cap',()=>{
+ const buffers=[2,5,8,10].map((seconds,index)=>{const b=voiceWav(seconds),v=new DataView(b.buffer);for(let i=44;i<b.length;i+=2)v.setInt16(i,1000*(index+1),true);return b;});
+ const merged=combineMeetingVoiceReferences(buffers),values=new Set(),v=new DataView(merged.buffer);for(let i=44;i<merged.length;i+=2)values.add(v.getInt16(i,true));assert.deepEqual([...values],[1000,2000,3000,4000]);assert.ok(validateVoiceWav(merged)<=10);assert.strictEqual(combineMeetingVoiceReferences([buffers[0]]),buffers[0]);
+});
+test('client extracts only confirmed isolated segment from its containing audio part',async()=>{
+ const calls=[],c=vm.createContext({console,Blob,setInterval(){},window:{addEventListener(){}},document:{},previewURL:x=>x,fetch:async url=>{calls.push(url);return new Response('audio');},researchFetch:async(action,b)=>{calls.push({action,b});return {sampleCount:1};}});
+ vm.runInContext(readFileSync(new URL('../meeting-recording.js',import.meta.url),'utf8'),c);
+ vm.runInContext("mrPrepareVoice=async(blob,range)=>{if(range.start!==2||range.end!==10)throw Error('wrong crop');return {base64:'sample'};}",c);
+ c.session={id,confirmedVoice:{participant:voices[0].id,segmentIds:['one']},segments:[{id:'one',speaker:'voice-'+voices[0].id,start:302,end:315}],audioParts:[{start:300,end:600,first:4,count:2,mime:'audio/webm'}]};c.person=voices[0].id;
+ assert.match(await vm.runInContext('mrSaveConfirmedVoice(session,person)',c),/1\/3/);assert.ok(calls[0].endsWith('index=4'));assert.ok(calls[1].endsWith('index=5'));assert.equal(calls[2].action,'recording-voice-sample');assert.equal(calls[2].b.segmentId,'one');
+});
+test('sample storage rolls back a racing confirmation and falls back to original for missing supplements',async()=>{
+ const f=fixture();await registerVoices(f);await create(f);const person=voices[0],recording={id,status:'ended',duration:10,segments:[{id:'turn',start:0,end:8,speaker:'voice-'+person.id}],voiceParticipants:[person],confirmedVoice:{participant:person.id,segmentIds:['turn']}};
+ f.sql.prepare('UPDATE research_records SET payload=? WHERE id=?').run(JSON.stringify(recording),'recording:'+id);
+ const put=f.env.BUCKET.put,deleted=[];f.env.BUCKET.put=async(...args)=>{await put(...args);f.sql.prepare('UPDATE research_records SET version=version+1 WHERE id=?').run('recording:'+id);};f.env.BUCKET.delete=async key=>deleted.push(key);
+ const result=await f.call('recording-voice-sample',{id,participant:person.id,segmentId:'turn',base64:Buffer.from(voiceWav(8)).toString('base64')});assert.equal(result.status,409);assert.equal(deleted.length,1);
+ const profile=JSON.parse(f.sql.prepare('SELECT payload FROM research_records WHERE id=?').get('voice:'+person.id).payload);assert.equal(profile.samples,undefined);
+ f.sql.prepare('UPDATE research_records SET payload=? WHERE id=?').run(JSON.stringify({...profile,samples:[{key:'missing-reference'}]}),'voice:'+person.id);
+ const refs=await meetingVoiceReferences(f.env,[person]);assert.equal(refs[0].data.split(',')[1],Buffer.from(voiceWav()).toString('base64'));
+});
