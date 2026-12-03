@@ -40,6 +40,7 @@ export async function librarySharingRequest(req,env,actor){
   if(path==='/api/library/members'&&read)return reply({members:actor.members.filter(m=>m.email!==actor.email)});
   const db=env.DB;await db.prepare('CREATE TABLE IF NOT EXISTS library_copies (id TEXT PRIMARY KEY, recipient TEXT NOT NULL, kind TEXT NOT NULL, sender_name TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, delivery_key TEXT UNIQUE NOT NULL, deleted INTEGER NOT NULL DEFAULT 0)').run();
   await db.prepare('CREATE INDEX IF NOT EXISTS library_recipient ON library_copies(recipient,kind,id)').run();
+  if(/^\/api\/library\/(folders|filing)\//.test(path))return await libraryFolders(req,db,actor,path,url,reply);
   if(path==='/api/library/share'&&req.method==='POST'){
    const body=await lsBody(req),kind=body.kind,artifact=validateSharedArtifact(kind,body.artifact),requestId=body.requestId;
    if(typeof requestId!=='string'||!/^[-\w]{10,80}$/.test(requestId)||!Array.isArray(body.recipients)||!body.recipients.length||body.recipients.length>20)return reply({error:'공유할 구성원을 선택해 주세요.'},400);
@@ -68,4 +69,38 @@ export async function librarySharingRequest(req,env,actor){
   const now=new Date().toISOString(),next=req.method==='PUT'?JSON.stringify(validateSharedArtifact(kind,body.artifact)):row.payload;
   const result=await db.prepare('UPDATE library_copies SET payload=?,updated_at=?,revision=revision+1,deleted=? WHERE id=? AND recipient=? AND revision=?').bind(next,now,req.method==='DELETE'?1:0,id,actor.email,body.revision).run();if(!result.meta?.changes)return reply({error:'다른 기기에서 변경되었습니다. 보관함을 다시 열어 주세요.'},409);return reply({ok:true,revision:row.revision+1});
  }catch(e){return reply({error:e.message||'공유 요청을 처리하지 못했습니다.'},400);}
+}
+
+async function libraryFolders(req,db,actor,path,url,reply){
+ await db.prepare('CREATE TABLE IF NOT EXISTS library_folders (id TEXT NOT NULL,recipient TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(recipient,kind,id),UNIQUE(recipient,kind,name))').run();
+ await db.prepare('CREATE TABLE IF NOT EXISTS library_filing (recipient TEXT NOT NULL,kind TEXT NOT NULL,item TEXT NOT NULL,folder TEXT NOT NULL,PRIMARY KEY(recipient,kind,item))').run();
+ const route=path.match(/^\/api\/library\/(folders|filing)\/(graph|table)(?:\/([-\w]{8,100}))?$/);if(!route)return reply({error:'폴더 경로를 확인해 주세요.'},404);
+ const [,mode,kind,id]=route;
+ if(mode==='folders'&&!id&&['GET','HEAD'].includes(req.method)){
+  const folders=await db.prepare('SELECT id,name,revision FROM library_folders WHERE recipient=? AND kind=? ORDER BY name').bind(actor.email,kind).all();
+  const filing=await db.prepare('SELECT f.item,f.folder FROM library_filing f JOIN library_copies c ON c.id=f.item AND c.recipient=f.recipient AND c.kind=f.kind JOIN library_folders d ON d.id=f.folder AND d.recipient=f.recipient AND d.kind=f.kind WHERE f.recipient=? AND f.kind=? AND c.deleted=0').bind(actor.email,kind).all();
+  return reply({folders:folders.results,assignments:Object.fromEntries(filing.results.map(r=>[r.item,r.folder]))});
+ }
+ if(!['POST','PUT','DELETE'].includes(req.method))return reply({error:'허용되지 않는 요청입니다.'},405);
+ const b=await lsBody(req);if(b.owner&&b.owner.toLowerCase()!==actor.email.toLowerCase())return reply({error:'로그인 계정이 변경되었습니다. 새로고침해 주세요.'},409);
+ if(mode==='filing'&&id&&req.method==='PUT'){
+  const item=await db.prepare('SELECT id FROM library_copies WHERE id=? AND recipient=? AND kind=? AND deleted=0').bind(id,actor.email,kind).first();if(!item)return reply({error:'내 보관함의 항목이 아닙니다.'},404);
+  if(b.folder===null){await db.prepare('DELETE FROM library_filing WHERE recipient=? AND kind=? AND item=?').bind(actor.email,kind,id).run();return reply({ok:true});}
+  if(typeof b.folder!=='string')return reply({error:'이동할 폴더를 선택해 주세요.'},400);
+  const result=await db.prepare('INSERT INTO library_filing(recipient,kind,item,folder) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM library_folders WHERE recipient=? AND kind=? AND id=?) ON CONFLICT(recipient,kind,item) DO UPDATE SET folder=excluded.folder').bind(actor.email,kind,id,b.folder,actor.email,kind,b.folder).run();
+  return result.meta?.changes?reply({ok:true}):reply({error:'폴더가 삭제되었거나 다른 계정의 폴더입니다.'},404);
+ }
+ if(mode!=='folders')return reply({error:'허용되지 않는 요청입니다.'},405);
+ if(!id&&req.method==='POST'||id&&req.method==='PUT'){
+  const name=lsText(b.name,40).trim();if(!name||['전체','미분류'].includes(name))return reply({error:'전체·미분류를 제외한 폴더 이름을 입력해 주세요.'},400);
+  const duplicate=await db.prepare('SELECT id FROM library_folders WHERE recipient=? AND kind=? AND name=?').bind(actor.email,kind,name).first();if(duplicate&&duplicate.id!==id)return reply({error:'같은 이름의 폴더가 있습니다.'},409);
+  if(!id){const count=await db.prepare('SELECT COUNT(*) n FROM library_folders WHERE recipient=? AND kind=?').bind(actor.email,kind).first();if(count.n>=100)return reply({error:'폴더는 최대 100개까지 만들 수 있습니다.'},400);const newId=crypto.randomUUID();await db.prepare('INSERT INTO library_folders(id,recipient,kind,name) VALUES(?,?,?,?)').bind(newId,actor.email,kind,name).run();return reply({ok:true,id:newId});}
+  const result=await db.prepare('UPDATE library_folders SET name=?,revision=revision+1 WHERE id=? AND recipient=? AND kind=? AND revision=?').bind(name,id,actor.email,kind,b.revision).run();return result.meta?.changes?reply({ok:true}):reply({error:'폴더가 변경되었습니다. 목록을 다시 열어 주세요.'},409);
+ }
+ if(id&&req.method==='DELETE'){
+  const row=await db.prepare('SELECT revision FROM library_folders WHERE id=? AND recipient=? AND kind=?').bind(id,actor.email,kind).first();if(!row)return reply({error:'내 폴더를 찾지 못했습니다.'},404);if(row.revision!==b.revision)return reply({error:'폴더가 변경되었습니다. 목록을 다시 열어 주세요.'},409);
+  const result=await db.batch([db.prepare('DELETE FROM library_filing WHERE recipient=? AND kind=? AND folder=? AND EXISTS(SELECT 1 FROM library_folders WHERE id=? AND recipient=? AND kind=? AND revision=?)').bind(actor.email,kind,id,id,actor.email,kind,b.revision),db.prepare('DELETE FROM library_folders WHERE id=? AND recipient=? AND kind=? AND revision=?').bind(id,actor.email,kind,b.revision)]);
+  return result[1].meta?.changes?reply({ok:true}):reply({error:'폴더가 변경되었습니다. 목록을 다시 열어 주세요.'},409);
+ }
+ return reply({error:'허용되지 않는 요청입니다.'},405);
 }

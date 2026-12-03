@@ -85,3 +85,34 @@ html .mr-linked-summary .mr-report-card li{background:transparent;color:inherit}
 html[data-hub-theme][data-theme] :is(.paper-archive,.paper-mobile-compact,.conference-log-card,.rr-connection,.rr-settings-note,.rr-usage>div,.rr-chat-empty span,.rr-private,.rr-question .rr-prose,.mr-controls,.group-speaker-next,.group-schedule .group-next-row){background:var(--ui-section);color:var(--ui-text);border-color:var(--ui-border)}
 html[data-hub-theme] :is(.conference-pass){--pass-paper:var(--ui-surface);--pass-ink:var(--ui-text);--pass-sub:var(--ui-muted);--pass-line:var(--ui-border);--pass-a:var(--ui-soft);--pass-b:var(--ui-soft);--pass-soft:var(--ui-soft)}
 html[data-hub-theme] :is(.archive-facts,.archive-mobile-actions,.rr-publication,.rr-overflow>div){background:var(--ui-surface);color:var(--ui-text);border-color:var(--ui-border)}
+
+/* Account-private folders: same controls and roles for graph/table libraries. */
+.library-folder-layout{display:grid;grid-template-columns:190px minmax(0,1fr);gap:22px;align-items:start}
+.library-folder-sidebar{border-right:1px solid var(--ui-border);padding-right:16px;min-width:0}
+.library-folder-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px}
+.library-folder-heading strong{color:var(--ui-text)}
+.library-folder-nav{display:flex;flex-direction:column;gap:6px}
+.library-folder-nav button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;min-height:40px}
+.library-folder-nav button span{overflow-wrap:anywhere;min-width:0}
+html .library-folder-nav button[aria-pressed=true]{background:var(--ui-action)!important;color:var(--ui-on-action)!important;border-color:var(--ui-action)!important}
+.library-folder-nav small{font-size:12px;color:inherit}
+.library-folder-manage{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}
+.library-folder-content{min-width:0}
+.library-folder-content article[hidden]{display:none!important}
+.library-folder-content .library-folder-move{display:grid;gap:5px;min-width:135px;max-width:100%;color:var(--ui-muted);font-size:12px}
+.library-folder-move select{width:100%;max-width:190px;color:var(--ui-text);background:var(--ui-surface);border:1px solid var(--ui-border)}
+.library-folder-content .plot-library-thumb{width:110px}
+.library-folder-content .table-library-thumb{max-width:180px;flex:0 1 180px}
+@media(max-width:760px){
+ .library-folder-layout{grid-template-columns:1fr;gap:12px}
+ .library-folder-sidebar{border-right:0;border-bottom:1px solid var(--ui-border);padding:0 0 12px}
+ .library-folder-nav{flex-direction:row;flex-wrap:wrap}
+ .library-folder-nav button{width:auto;max-width:100%;min-height:44px}
+ .library-folder-manage{margin-top:8px}
+ .library-folder-content .plot-library-thumb{width:80px}
+ .library-folder-content .plot-library-info{flex-basis:calc(100% - 100px)}
+ .library-folder-content .table-library-info{min-width:0;flex-basis:100%}
+ .library-folder-content .library-folder-move{width:100%;min-width:0}
+ .library-folder-move select{max-width:none;min-height:44px;font-size:16px}
+ .library-folder-heading button,.library-folder-manage button{min-height:44px}
+}

@@ -18,3 +18,52 @@ test('shared graphs preserve symbol fill and normalized title positions',()=>{co
 test('sharing keeps each new directional symbol',()=>{for(const shape of ['triangleDown','triangleLeft','triangleRight'])assert.equal(validateSharedArtifact('graph',{...graph,settings:{series:[{shape,fill:'hollow'}]}}).settings.series[0].shape,shape);});
 
 test('personal graphs and tables belong to authenticated accounts across sessions; imports never overwrite or resurrect',async()=>{const f=setup();for(const [kind,artifact] of [['graph',graph],['table',table]]){const id=crypto.randomUUID(),body={id,artifact,owner:B};assert.equal((await f.call(B,kind,'POST',body,false)).status,403);assert.equal((await f.call(null,kind,'POST',body)).status,401);assert.equal((await f.call(C,kind,'POST',body)).status,409);assert.equal((await f.call(B,kind,'POST',body)).status,200);assert.equal((await f.call(B,kind,'POST',body)).status,200);assert.equal((await (await f.call(A,kind)).json()).items.length,0);let item=(await (await f.call(B,kind)).json()).items[0];assert.equal(item.id,id);assert.equal(item.revision,1);assert.equal((await f.call(C,kind+'/'+id,'PUT',{revision:1,artifact})).status,404);assert.equal((await f.call(C,kind,'POST',{id,artifact})).status,409);assert.equal((await f.call(B,kind+'/'+id,'PUT',{revision:1,artifact:{...artifact,name:'New'}})).status,200);assert.equal((await f.call(B,kind+'/'+id,'PUT',{revision:1,artifact})).status,409);assert.equal((await f.call(B,kind,'POST',{...body,import:true})).status,200);item=(await (await f.call(B,kind)).json()).items[0];assert.equal(item.name,'New');assert.equal(item.revision,2);assert.equal((await f.call(B,kind+'/'+id,'DELETE',{revision:2})).status,200);const tombstone=await (await f.call(B,kind,'POST',{...body,import:true})).json();assert.equal(tombstone.deleted,true);assert.equal((await (await f.call(B,kind)).json()).items.length,0);assert.equal((await f.call(B,kind,'POST',body)).status,409);}});
+
+test('folder names and filing are account-owned and isolated between graphs and tables',async()=>{
+ const f=setup();
+ for(const [kind,artifact] of [['graph',graph],['table',table]]){
+  const item=crypto.randomUUID();await f.call(B,kind,'POST',{id:item,artifact});
+  assert.equal((await f.call(B,'folders/'+kind,'POST',{name:'내 실험'},false)).status,403);
+  const created=await f.call(B,'folders/'+kind,'POST',{name:'내 실험'});assert.equal(created.status,200);const {id}=await created.json();
+  assert.equal((await f.call(B,'folders/'+kind,'POST',{name:'내 실험'})).status,409);
+  assert.equal((await f.call(B,'folders/'+kind,'POST',{name:'미분류'})).status,400);
+  assert.equal((await f.call(B,'folders/'+kind,'POST',{name:' '.repeat(10)})).status,400);
+  assert.equal((await f.call(C,'folders/'+kind,'POST',{name:'내 실험'})).status,200);
+  assert.equal((await f.call(C,'filing/'+kind+'/'+item,'PUT',{folder:id})).status,404);
+  const other=crypto.randomUUID();await f.call(C,kind,'POST',{id:other,artifact});
+  assert.equal((await f.call(C,'filing/'+kind+'/'+other,'PUT',{folder:id})).status,404);
+  assert.equal((await f.call(B,'filing/'+kind+'/'+item,'PUT',{folder:id,owner:C})).status,409);
+  assert.equal((await f.call(B,'filing/'+kind+'/'+item,'PUT',{folder:id})).status,200);
+  assert.equal((await f.call(B,'folders/'+kind+'/'+id,'PUT',{name:'측정 결과',revision:1})).status,200);
+  assert.equal((await f.call(B,'folders/'+kind+'/'+id,'PUT',{name:'오래된 변경',revision:1})).status,409);
+  let view=await(await f.call(B,'folders/'+kind)).json();assert.equal(view.folders[0].name,'측정 결과');assert.equal(view.assignments[item],id);
+  assert.deepEqual((await(await f.call(A,'folders/'+kind)).json()).folders,[]);
+  assert.equal((await f.call(B,kind+'/'+item,'PUT',{revision:1,artifact:{...artifact,name:'Edited'}})).status,200);
+  assert.equal((await(await f.call(B,'folders/'+kind)).json()).assignments[item],id);
+  assert.equal((await f.call(B,'folders/'+kind+'/'+id,'DELETE',{revision:1})).status,409);
+  assert.equal((await f.call(B,'folders/'+kind+'/'+id,'DELETE',{revision:2})).status,200);
+  view=await(await f.call(B,'folders/'+kind)).json();assert.deepEqual(view.assignments,{});assert.equal(view.folders.length,0);
+  const items=(await(await f.call(B,kind)).json()).items;assert.equal(items.length,1);assert.equal(items[0].name,'Edited');assert.equal(items[0].revision,2);
+ }
+});
+test('shared graph and table copies always start unclassified without sender folder metadata',async()=>{
+ const f=setup();for(const [kind,artifact] of [['graph',graph],['table',table]]){
+  const own=crypto.randomUUID();await f.call(B,kind,'POST',{id:own,artifact});
+  const {id:folder}=await(await f.call(B,'folders/'+kind,'POST',{name:'학생별 정리'})).json();await f.call(B,'filing/'+kind+'/'+own,'PUT',{folder});
+  const {id:recipientFolder}=await(await f.call(C,'folders/'+kind,'POST',{name:'학생별 정리'})).json();
+  await f.call(B,'share','POST',{kind,artifact:{...artifact,folderId:folder,folder},recipients:[C],requestId:'folder-share-'+kind});
+  const item=(await(await f.call(C,kind)).json()).items[0];assert.equal(item.folder,undefined);assert.equal(item.folderId,undefined);
+  assert.deepEqual((await(await f.call(C,'folders/'+kind)).json()).assignments,{});
+  await f.call(C,'filing/'+kind+'/'+item.id,'PUT',{folder:recipientFolder});
+  await f.call(C,kind+'/'+item.id,'PUT',{revision:1,artifact:{...artifact,name:'Recipient edit'}});
+  assert.equal((await(await f.call(C,'folders/'+kind)).json()).assignments[item.id],recipientFolder);
+  await f.call(C,'filing/'+kind+'/'+item.id,'PUT',{folder:null});assert.deepEqual((await(await f.call(C,'folders/'+kind)).json()).assignments,{});
+  assert.equal((await(await f.call(B,'folders/'+kind)).json()).assignments[own],folder);
+ }
+});
+test('folder routes reject nonmembers and cannot file into the other artifact type',async()=>{
+ const f=setup();assert.equal((await f.call(null,'folders/graph')).status,401);assert.equal((await f.call('outsider@example.test','folders/graph')).status,403);
+ const {id:folder}=await(await f.call(B,'folders/graph','POST',{name:'임의의 이름'})).json();const item=crypto.randomUUID();await f.call(B,'table','POST',{id:item,artifact:table});assert.equal((await f.call(B,'filing/table/'+item,'PUT',{folder})).status,404);
+ assert.equal((await f.call(C,'folders/graph/'+folder,'DELETE',{revision:1})).status,404);
+ assert.equal((await(await f.call(B,'folders/table')).json()).folders.length,0);
+});
