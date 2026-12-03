@@ -302,13 +302,13 @@ test('roll call matches registered names without assuming the named person spoke
  const many=[...voices,{id:'extra-001',name:'학생가',role:'student'},{id:'extra-002',name:'학생나',role:'student'}];assert.equal(matchMeetingVoices('김하나 이지민 학생가 학생나',many).status,'review');
 });
 test('voice identity stays stable across chunks and unrecognized voices remain unassigned',()=>{
- const part={start:300,end:600},data={segments:[{speaker:'voice1',text:'결과입니다',start:1,end:2},{speaker:'other',text:'네',start:3,end:4}]};const a=labelKnownMeetingSegments(data,voices,part,1),b=labelKnownMeetingSegments(data,voices,{start:600,end:900},2);assert.equal(a[0].speaker,b[0].speaker);assert.equal(a[0].speaker,'voice-'+voices[1].id);assert.equal(a[1].speaker,'speaker-unmatched');assert.equal(a[0].start,301);
+ const part={start:300,end:600},data={segments:[{speaker:'voice1',text:'결과입니다',start:1,end:2},{speaker:'other',text:'네',start:3,end:4}]};const a=labelKnownMeetingSegments(data,voices,part,1),b=labelKnownMeetingSegments(data,voices,{start:600,end:900},2);assert.equal(a[0].speaker,b[0].speaker);assert.equal(a[0].speaker,'voice-'+voices[1].id);assert.equal(a[1].speaker,'speaker-unmatched-1-1');assert.notEqual(a[1].speaker,b[1].speaker);assert.equal(a[0].start,301);
 });
 test('roll call and registered references drive subsequent transcription end to end',async()=>{
  const f=fixture();await registerVoices(f);await create(f);await f.call('recording-audio',{id,index:0,base64:'AQID'});await f.call('recording-audio',{id,index:1,base64:'AQID'});
  await f.call('recording-save',{...snap,segments:[],audioCount:2,audioParts:[{first:0,count:1,start:0,end:8,mime:'audio/webm'},{first:1,count:1,start:8,end:40,mime:'audio/webm'}]});f.env.OPENAI_API_KEY='test-secret';let calls=0;const old=globalThis.fetch;
  globalThis.fetch=async(url,options)=>{if(url.includes('/models/'))return Response.json({});calls++;const form=options.body;if(calls===1){assert.deepEqual(form.getAll('known_speaker_names[]'),[]);return Response.json({segments:[{speaker:'A',start:0,end:7,text:'오늘 참여자는 홍길동 교수, 김하나, 이지민입니다.'}]});}assert.deepEqual(form.getAll('known_speaker_names[]'),['voice0','voice1','voice2']);assert.equal(form.getAll('known_speaker_references[]').length,3);return Response.json({segments:[{speaker:'voice1',start:0,end:3,text:'실험 결과를 설명합니다.'},{speaker:'voice0',start:4,end:6,text:'조건을 비교해주세요.'}]});};
- try{let r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);let m=await r.json();assert.equal(m.voiceSelection.status,'ready');assert.equal(m.segments[0].speaker,'voice-'+voices[0].id);r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);m=await r.json();assert.equal(m.segments[1].speaker,'voice-'+voices[1].id);assert.equal(m.speakers[m.segments[1].speaker],'김하나 · 학생');assert.equal(m.speakers[m.segments[2].speaker],'홍길동 · 교수님');assert.equal(m.transcription.status,'completed');}finally{globalThis.fetch=old;}
+ try{let r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);let m=await r.json();assert.equal(m.voiceSelection.status,'ready');assert.equal(m.segments[0].speaker,'speaker-unmatched-0-1');r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);m=await r.json();assert.equal(m.segments[1].speaker,'voice-'+voices[1].id);assert.equal(m.speakers[m.segments[1].speaker],'김하나 · 학생');assert.equal(m.speakers[m.segments[2].speaker],'홍길동 · 교수님');assert.equal(m.transcription.status,'completed');}finally{globalThis.fetch=old;}
 });
 test('ambiguous roster pauses transcription and manual confirmation resumes it',async()=>{
  const f=fixture();await registerVoices(f);await create(f);await f.call('recording-save',snap);let m=JSON.parse(f.sql.prepare('SELECT payload FROM research_records WHERE id=?').get('recording:'+id).payload);m.voiceSelection={status:'review'};m.transcription={completedParts:1,status:'partial'};m.processing={status:'queued'};f.sql.prepare('UPDATE research_records SET payload=? WHERE id=?').run(JSON.stringify(m),'recording:'+id);
@@ -378,7 +378,7 @@ test('manually selected professor and students use registered voices from the fi
  await f.call('recording-save',{...snap,segments:[],audioCount:2,audioParts:[{first:0,count:1,start:0,end:8,mime:'audio/webm'},{first:1,count:1,start:8,end:40,mime:'audio/webm'}]});
  f.env.OPENAI_API_KEY='test-secret';const old=globalThis.fetch;let calls=0;
  globalThis.fetch=async(url,options)=>{if(url.includes('/models/'))return Response.json({});calls++;assert.deepEqual(options.body.getAll('known_speaker_names[]'),['voice0','voice1','voice2']);assert.equal(options.body.getAll('known_speaker_references[]').length,3);return Response.json({segments:[{speaker:'voice1',start:0,end:2,text:'학생 발언'},{speaker:'voice0',start:2,end:4,text:'교수 발언'},{speaker:'other',start:4,end:5,text:'불명확'},{speaker:'voice2',start:5,end:7,text:'다른 학생 발언'}]});};
- try{for(let i=0;i<2;i++){const r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);const m=await r.json();assert.deepEqual(m.segments.slice(i*4).map(s=>s.speaker),['voice-'+voices[1].id,'voice-'+voices[0].id,'speaker-unmatched','voice-'+voices[2].id]);assert.equal(m.speakers['voice-'+voices[0].id],'홍길동 · 교수님');}assert.equal(calls,2);}finally{globalThis.fetch=old;}
+ try{for(let i=0;i<2;i++){const r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);const m=await r.json();assert.deepEqual(m.segments.slice(i*4).map(s=>s.speaker),['voice-'+voices[1].id,'voice-'+voices[0].id,'speaker-unmatched-'+i+'-1','voice-'+voices[2].id]);assert.equal(m.speakers['voice-'+voices[0].id],'홍길동 · 교수님');}assert.equal(calls,2);}finally{globalThis.fetch=old;}
 });
 
 
@@ -427,4 +427,31 @@ test('summary opening saves pending metadata first and never replaces an active 
  await vm.runInContext("mrOpenNotificationRecording('other')",c);assert.equal(fetched,1);
  vm.runInContext('meetingRecorder.active=true;',c);
  await assert.rejects(vm.runInContext("mrOpenNotificationRecording('new')",c),/녹음/);assert.equal(fetched,1);
+});
+
+
+test('selected reference matching has no professor prerequisite and reconnects unique registered names',async()=>{
+ const {meetingStartParticipants}=await import('../server/meeting-recording.mjs');
+ for(const p of voices){const r=meetingStartParticipants([{name:p.name,role:p.role}],voices);assert.equal(r.voiceEnrollment,true);assert.deepEqual(r.voiceParticipants,[p]);assert.deepEqual(r.voiceCatalog,[p]);assert.equal(r.attendees[0].voiceId,p.id);}
+ const r=meetingStartParticipants([{name:'홍 길 동',role:'professor'},{name:voices[1].name,role:'student'}],voices);assert.deepEqual(r.voiceParticipants,[voices[0],voices[1]]);
+ const extra=Array.from({length:5},(_,i)=>({id:'voice-extra-'+i,name:'Person'+i,role:'student'}));assert.throws(()=>meetingStartParticipants(extra.map(p=>({...p,voiceId:p.id})),extra),/최대 4명/);
+});
+test('unmatched clusters remain separate and survive snapshot validation',()=>{
+ const data={segments:[{speaker:'A',start:0,end:1,text:'a'},{speaker:'B',start:1,end:2,text:'b'},{speaker:'A',start:2,end:3,text:'a again'},{speaker:'voice0',start:3,end:4,text:'known'},{start:4,end:5,text:'missing'},{start:5,end:6,text:'missing again'}]},segments=labelKnownMeetingSegments(data,[voices[0]],{start:0,end:8},0);
+ assert.equal(segments[0].speaker,segments[2].speaker);assert.notEqual(segments[0].speaker,segments[1].speaker);assert.notEqual(segments[4].speaker,segments[5].speaker);assert.equal(segments[3].speaker,'voice-'+voices[0].id);
+ const checked=validateMeetingSnapshot({...snap,segments,speakers:{[segments[0].speaker]:'화자 확인 필요 1'}});assert.equal(checked.speakers[segments[0].speaker],'화자 확인 필요 1');
+});
+test('voice correction assigns only the selected cluster and never demotes other professor speech',async()=>{
+ const f=fixture();await registerVoices(f);await f.call('recording-create',{id,markers:[markers[0]],mime:'audio/webm',attendees:voices.slice(0,2).map(p=>({name:p.name,role:p.role,voiceId:p.id}))});
+ const segments=[{id:'a',start:0,end:2,text:'교수 발언',speaker:'voice-'+voices[0].id},{id:'b',start:3,end:4,text:'미확인 하나',speaker:'speaker-unmatched-0-1'},{id:'c',start:5,end:6,text:'미확인 둘',speaker:'speaker-unmatched-0-2'},{id:'d',start:7,end:8,text:'학생 발언',speaker:'voice-'+voices[1].id}];
+ assert.equal((await f.call('recording-save',{...snap,segments})).status,200);
+ let m=await(await f.call('recording-detail?id='+id)).json();
+ assert.equal((await f.call('recording-speaker-roles',{id,version:m.version,speaker:segments[1].speaker,participant:voices[2].id})).status,400);
+ const r=await f.call('recording-speaker-roles',{id,version:m.version,speaker:segments[1].speaker,participant:voices[0].id});assert.equal(r.status,200);m=await r.json();
+ assert.equal(m.segments[1].speaker,m.segments[0].speaker);assert.equal(m.segments[2].speaker,segments[2].speaker);assert.equal(m.speakers[m.segments[0].speaker],'홍길동 · 교수님');assert.equal(m.speakers[m.segments[3].speaker],'김하나 · 학생');
+});
+test('only selected references including professor are sent, never the full registered roster',async()=>{
+ const f=fixture();await registerVoices(f);await f.call('recording-create',{id,markers:[markers[0]],mime:'audio/webm',attendees:voices.slice(0,2).map(p=>({name:p.name,role:p.role}))});await f.call('recording-audio',{id,index:0,base64:'AQID'});await f.call('recording-save',{...snap,segments:[],audioCount:1,audioParts:[{first:0,count:1,start:0,end:40,mime:'audio/webm'}]});f.env.OPENAI_API_KEY='test-secret';const old=globalThis.fetch;
+ globalThis.fetch=async(url,options)=>{if(url.includes('/models/'))return Response.json({});assert.deepEqual(options.body.getAll('known_speaker_names[]'),['voice0','voice1']);assert.equal(options.body.getAll('known_speaker_references[]').length,2);return Response.json({segments:[{speaker:'voice0',start:0,end:5,text:'교수 발언'},{speaker:'voice1',start:6,end:8,text:'학생 발언'},{speaker:'voice2',start:9,end:10,text:'후보 외 이름'}]});};
+ try{const r=await f.call('recording-transcribe',{id});assert.equal(r.status,200);const m=await r.json();assert.equal(m.voiceParticipants.length,2);assert.equal(m.segments[0].speaker,'voice-'+voices[0].id);assert.equal(m.segments[2].speaker,'speaker-unmatched-0-1');}finally{globalThis.fetch=old;}
 });

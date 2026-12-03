@@ -20,7 +20,7 @@ export function validateMeetingSnapshot(b){
  let prev=-1;const markers=b.markers.map(m=>{if(!Number.isFinite(m.at)||m.at<prev||m.at<0||m.at>b.duration+2)throw mrFail('주제 전환 시간을 확인해주세요.');prev=m.at;return {at:m.at,topic:m.topic===null?null:mrId(m.topic),title:String(m.title||'미분류').slice(0,120)};});
  if(!markers.length||markers[0].at!==0)throw mrFail('회의 시작 주제가 필요합니다.');
  const seen=new Set();const segments=b.segments.map(s=>{if(typeof s.id!=='string'||s.id.length>100||seen.has(s.id)||!Number.isFinite(s.start)||!Number.isFinite(s.end)||s.start<0||s.end<s.start||s.end>b.duration+10||typeof s.text!=='string'||s.text.length>4000)throw mrFail('전사 구간을 확인해주세요.');seen.add(s.id);return {id:s.id,start:s.start,end:s.end,text:s.text,...(typeof s.rawText==='string'?{rawText:s.rawText.slice(0,4000),termCorrected:true}:{}),speaker:String(s.speaker||'화자').slice(0,60),topic:meetingTopicAt(markers,s.start)};});
- const names={};for(const [k,v] of Object.entries(b.speakers||{}).slice(0,30))if(/^(speaker-(\d+|unmatched)|voice-[-\w]{8,100})$/.test(k))names[k]=String(v).slice(0,60);
+ const names={};for(const [k,v] of Object.entries(b.speakers||{}).slice(0,1000))if(/^(speaker-(\d+|unmatched(?:-\d+-\d+)?)|voice-[-\w]{8,100})$/.test(k))names[k]=String(v).slice(0,60);
  return {duration:b.duration,markers,segments,speakers:names,status:['recording','paused','ended','interrupted'].includes(b.status)?b.status:'interrupted'};
 }
 export function meetingStartParticipants(input,catalog){
@@ -29,12 +29,13 @@ export function meetingStartParticipants(input,catalog){
  const seen=new Set();const attendees=input.map(p=>{
   if(!p||typeof p.name!=='string'||!p.name.trim()||p.name.length>100||!['professor','student'].includes(p.role)||p.email!==undefined&&(typeof p.email!=='string'||p.email.length>254))throw mrFail('참여 연구자 정보를 확인해주세요.');
   const name=p.name.trim(),email=p.email?.trim().toLowerCase(),key=email||name;if(seen.has(key))throw mrFail('참여 연구자가 중복되었습니다.');seen.add(key);
-  const voice=p.voiceId?catalog.find(v=>v.id===p.voiceId):null;if(p.voiceId&&(!voice||voice.role!==p.role))throw mrFail('등록 음성이 변경되었습니다. 참여자를 다시 선택해주세요.');
+  const matches=catalog.filter(v=>v.role===p.role&&mrVoiceName(v.name)===mrVoiceName(name));const voice=p.voiceId?catalog.find(v=>v.id===p.voiceId):matches.length===1?matches[0]:null;if(p.voiceId&&(!voice||voice.role!==p.role))throw mrFail('등록 음성이 변경되었습니다. 참여자를 다시 선택해주세요.');
   return {name,role:p.role,...(email?{email}:{}),...(voice?{voiceId:voice.id}:{})};
  });
  const selected=catalog.filter(v=>attendees.some(p=>p.voiceId===v.id));
- const useVoices=selected.length>0&&selected.length<=4&&selected.filter(v=>v.role==='professor').length===1;
- return {attendees,voiceEnrollment:useVoices,voiceCatalog:catalog,voiceParticipants:useVoices?selected:[],voiceSelection:{status:useVoices?'ready':'disabled',source:'manual',participants:useVoices?selected:[]}};
+ if(selected.length>4)throw mrFail('등록 음성 비교는 한 회의에 최대 4명입니다. 참여자를 확인해주세요.');
+ const useVoices=selected.length>0&&selected.length<=4;
+ return {attendees,voiceEnrollment:useVoices,voiceCatalog:selected,voiceParticipants:useVoices?selected:[],voiceSelection:{status:useVoices?'ready':'disabled',source:'manual',reason:useVoices?'선택한 참여자의 등록 음성으로 동일하게 비교합니다.':'선택한 참여자에게 연결된 등록 음성이 없습니다.',participants:useVoices?selected:[]}};
 }
 export async function meetingRecordingRequest(req,env,actor,helpers={}){
  const url=new URL(req.url),action=url.pathname.split('/').at(-1),reply=(b,status=200)=>Response.json(b,{status,headers:{'Cache-Control':'private, no-store','Vary':'Cookie','X-Content-Type-Options':'nosniff'}});
@@ -113,10 +114,18 @@ export async function meetingRecordingRequest(req,env,actor,helpers={}){
   if(['queued','working'].includes(current.processing?.status))throw mrFail('회의 처리 완료 후 수정해주세요.',409);
   if(!['ended','interrupted'].includes(current.status))throw mrFail('회의 종료 후 교수님을 변경할 수 있습니다.',409);
   if(b.version!==current.version)throw mrFail('회의 기록이 변경되었습니다. 다시 열어주세요.',409);
-  if(typeof b.professor!=='string'||!current.segments.some(x=>x.speaker===b.professor&&x.text.trim()))throw mrFail('교수님의 발언을 선택해주세요.');
-  const speakers=current.voiceEnrollment?Object.fromEntries([...new Set(current.segments.map(s=>s.speaker))].map(key=>{const p=(current.voiceParticipants||[]).find(p=>'voice-'+p.id===key);return [key,key===b.professor?(p?.name?p.name+' · ':'')+'교수님':p?p.name+' · 학생':'화자 확인 필요'];})):meetingSpeakerRoles(current.segments,b.professor);
-  if(JSON.stringify(speakers)===JSON.stringify(current.speakers))return reply(current);
-  const next={...current,speakers,summaryProgress:{},summaryEpoch:(current.summaryEpoch||0)+1,summary:Object.fromEntries(Object.entries(current.summary||{}).map(([k,v])=>[k,{...v,rolesChanged:true}]))};delete next.version;
+  const source=b.speaker||b.professor;
+  if(typeof source!=='string'||!current.segments.some(x=>x.speaker===source&&x.text.trim()))throw mrFail('확인할 발언을 선택해주세요.');
+  let segments=current.segments,speakers;
+  if(current.voiceEnrollment){
+   const candidates=current.voiceParticipants||[],professors=candidates.filter(p=>p.role==='professor');
+   const target=b.participant?candidates.find(p=>p.id===b.participant):professors.length===1?professors[0]:null;
+   if(!target)throw mrFail('이 회의에서 선택한 참여자를 지정해주세요.');
+   segments=segments.map(s=>s.speaker===source?{...s,speaker:'voice-'+target.id}:s);
+   speakers=meetingVoiceLabels(candidates,segments);
+  }else speakers=meetingSpeakerRoles(segments,b.professor);
+  if(JSON.stringify(speakers)===JSON.stringify(current.speakers)&&JSON.stringify(segments)===JSON.stringify(current.segments))return reply(current);
+  const next={...current,segments,speakers,summaryProgress:{},summaryEpoch:(current.summaryEpoch||0)+1,summary:Object.fromEntries(Object.entries(current.summary||{}).map(([k,v])=>[k,{...v,rolesChanged:true}]))};delete next.version;
   const result=await db.prepare("UPDATE research_records SET payload=?,version=version+1 WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM research_jobs WHERE topic=? AND status IN ('pending','uncertain'))").bind(JSON.stringify(next),key,b.version,key).run();
   if(!result.meta?.changes)throw mrFail('전사·요약 처리 중이거나 기록이 변경되었습니다. 처리 후 다시 시도해주세요.',409);
   return reply(await read(id));
@@ -188,7 +197,7 @@ export async function meetingRecordingRequest(req,env,actor,helpers={}){
    if(!env.BUCKET||!current.audioCount)throw mrFail('저장된 녹음이 없습니다.');
    if(!part)throw mrFail('녹음 구간을 확인해주세요.');
    audio=await meetingAudioBlob(env,id,part);
-   if(!current.voiceEnrollment&&partIndex>0&&parts[0].end-parts[0].start>=3&&parts[0].end-parts[0].start<=10){
+   if(!current.voiceSelection&&!current.voiceEnrollment&&partIndex>0&&parts[0].end-parts[0].start>=3&&parts[0].end-parts[0].start<=10){
     const sample=await meetingAudioBlob(env,id,parts[0]),bytes=new Uint8Array(await sample.arrayBuffer());let binary='';for(let at=0;at<bytes.length;at+=8192)binary+=String.fromCharCode(...bytes.subarray(at,at+8192));reference='data:'+parts[0].mime.split(';')[0]+';base64,'+btoa(binary);
    }
   }else{
@@ -215,17 +224,17 @@ export async function meetingRecordingRequest(req,env,actor,helpers={}){
    if(transcribe){
     if(!Array.isArray(data.segments))throw mrFail('화자별 전사 결과가 반환되지 않았습니다.',502);
     const previous=partIndex?latest.segments:[],speakers=new Map();let nextSpeaker=Math.max(0,...previous.map(x=>Number(x.speaker.replace('speaker-',''))||0))+1;
-    let segments=data.segments.map((segment,i)=>{const raw=String(segment.speaker??'unknown');if(!speakers.has(raw))speakers.set(raw,raw==='professor'||(!partIndex&&!speakers.size)?'speaker-0':'speaker-'+nextSpeaker++);const start=part.start+Math.max(0,Number(segment.start)||0),end=part.start+Math.max(Number(segment.start)||0,Number(segment.end)||0);return {id:'stt-'+partIndex+'-'+i,start:Math.min(start,part.end),end:Math.min(end,part.end),text:String(segment.text||''),speaker:speakers.get(raw)};});
+    let segments=data.segments.map((segment,i)=>{const raw=String(segment.speaker??'unknown');if(!speakers.has(raw))speakers.set(raw,raw==='professor'||(!current.voiceSelection&&!partIndex&&!speakers.size)?'speaker-0':'speaker-'+nextSpeaker++);const start=part.start+Math.max(0,Number(segment.start)||0),end=part.start+Math.max(Number(segment.start)||0,Number(segment.end)||0);return {id:'stt-'+partIndex+'-'+i,start:Math.min(start,part.end),end:Math.min(end,part.end),text:String(segment.text||''),speaker:speakers.get(raw)};});
     if(current.voiceEnrollment){
      if(partIndex===0&&current.voiceSelection?.source!=='manual'){const selection=current.voiceSelection?.source==='manual'&&current.voiceSelection.status==='ready'?current.voiceSelection:matchMeetingVoices(data.segments.map(s=>s.text).join(' '),current.voiceCatalog||[]);updated.voiceSelection=selection;updated.voiceParticipants=selection.participants;
-      // Roll call is spoken by the professor; do not treat a called name as that speaker's voice.
-      const professor=selection.participants.filter(p=>p.role==='professor');segments=segments.map(x=>({...x,speaker:professor.length===1?'voice-'+professor[0].id:'speaker-unmatched'}));
+      // A spoken attendee name is not evidence of the current speaker identity.
+      segments=labelKnownMeetingSegments(data,[],part,partIndex);
      }else segments=labelKnownMeetingSegments(data,current.voiceParticipants,part,partIndex);
     }
     updated.segments=validateMeetingSnapshot({...latest,segments:[...previous,...segments]}).segments;
     const termTopics=[...new Set(updated.segments.map(s=>s.topic).filter(Boolean))];const termMap=new Map();for(const t of termTopics)termMap.set(t,await meetingTermRules(db,t));
     updated.segments=updated.segments.map(s=>{const rawText=s.rawText||s.text;const text=meetingApplyTerms(rawText,termMap.get(s.topic)||[]);return {...s,text,...(text!==rawText?{rawText,termCorrected:true}:{})};});
-    updated.speakers=current.voiceEnrollment?meetingVoiceLabels(updated.voiceParticipants||current.voiceParticipants||[]):meetingSpeakerRoles(updated.segments,updated.segments.some(x=>x.speaker==='speaker-0')?'speaker-0':null);
+    updated.speakers=current.voiceEnrollment?meetingVoiceLabels(updated.voiceParticipants||current.voiceParticipants||[],updated.segments):meetingSpeakerRoles(updated.segments,updated.segments.some(x=>x.speaker==='speaker-0')?'speaker-0':null);
     updated.transcription={status:['ended','interrupted'].includes(latest.status)&&partIndex+1===(latest.audioParts?.length||parts.length)?'completed':'partial',completedParts:partIndex+1,totalParts:parts.length,model,created:new Date().toISOString()};
     cost=Math.ceil(Math.max(part.end-part.start,Number(data.duration)||0)/60*6000);usage={transcription:cost,estimated:true};
    }else{if(data.status&&data.status!=='completed')throw mrFail('요약이 완성되지 않았습니다. 원문은 보관되어 있습니다.',502);const content=(data.output||[]).flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n');if(!content)throw mrFail('요약이 반환되지 않았습니다.',502);if(latest.summary?.[topic])updated.summaryHistory=[...(latest.summaryHistory||[]),{topic,...latest.summary[topic]}];const contents=[...(latest.summaryProgress?.[topic]?.contents||[]),content];updated.summaryProgress={...latest.summaryProgress,[topic]:{contents,total:summaryTotal}};if(contents.length===summaryTotal){updated.summary={...latest.summary,[topic]:{content:contents.join('\n\n'),status:'reviewed',autoRegistered:true,revision:(latest.summary?.[topic]?.revision||0)+1,registeredAt:new Date().toISOString(),model,correctionSources:corrections.map(({before,after,...source})=>source),knowledgeSources:knowledge.map(({content,...source})=>source),backgroundSources:[...new Set(background.flatMap(e=>e.sources))],updated:new Date().toISOString(),notificationAt:new Date().toISOString(),notificationEpoch:current.summaryEpoch||0}};updated.summaryNotice=meetingNotificationAnchor(latest)||meetingNotificationAnchor(updated);delete updated.summaryProgress[topic];}cost=Math.ceil((data.usage?.input_tokens||0)*2.5+(data.usage?.output_tokens||0)*10)||reserve;usage={input:Math.ceil((data.usage?.input_tokens||0)*2.5),output:Math.ceil((data.usage?.output_tokens||0)*10),estimated:true};}
@@ -374,9 +383,19 @@ async function meetingVoiceReferences(env,participants){
  const out=[];for(const [i,p] of participants.entries()){const o=await env.BUCKET?.get('meeting-voices/'+mrId(p.id)+'.wav');if(!o)throw mrFail('등록 음성을 찾을 수 없습니다. 참여자 음성을 확인해주세요.',409);const bytes=new Uint8Array(await o.arrayBuffer());let binary='';for(let at=0;at<bytes.length;at+=8192)binary+=String.fromCharCode(...bytes.subarray(at,at+8192));out.push({name:'voice'+i,data:'data:audio/wav;base64,'+btoa(binary),participant:p});}return out;
 }
 export function labelKnownMeetingSegments(data,participants,part,partIndex){
- return data.segments.map((s,i)=>{const n=/^voice([0-3])$/.exec(String(s.speaker||'')),p=n&&participants[Number(n[1])];return {id:'stt-'+partIndex+'-'+i,start:Math.min(part.end,part.start+Math.max(0,Number(s.start)||0)),end:Math.min(part.end,part.start+Math.max(Number(s.start)||0,Number(s.end)||0)),text:String(s.text||''),speaker:p?'voice-'+p.id:'speaker-unmatched'};});
+ // Provider cluster IDs are local to one audio chunk, not stable across chunks.
+ const unknown=new Map();
+ return data.segments.map((s,i)=>{const raw=String(s.speaker??'').trim(),n=/^voice([0-3])$/.exec(raw),p=n&&participants[Number(n[1])];
+  const cluster=!raw||/^(unknown|unidentified)$/i.test(raw)?'segment-'+i:raw;
+  if(!p&&!unknown.has(cluster))unknown.set(cluster,unknown.size+1);
+  return {id:'stt-'+partIndex+'-'+i,start:Math.min(part.end,part.start+Math.max(0,Number(s.start)||0)),end:Math.min(part.end,part.start+Math.max(Number(s.start)||0,Number(s.end)||0)),text:String(s.text||''),speaker:p?'voice-'+p.id:'speaker-unmatched-'+partIndex+'-'+unknown.get(cluster)};
+ });
 }
-function meetingVoiceLabels(participants){return {...Object.fromEntries(participants.map(p=>['voice-'+p.id,p.name+' · '+(p.role==='professor'?'교수님':'학생')])),'speaker-unmatched':'화자 확인 필요'};}
+function meetingVoiceLabels(participants,segments=[]){
+ const names={...Object.fromEntries(participants.map(p=>['voice-'+p.id,p.name+' · '+(p.role==='professor'?'교수님':'학생')])),'speaker-unmatched':'화자 확인 필요'};
+ let number=0;for(const s of segments)if(s.speaker.startsWith('speaker-unmatched-')&&!names[s.speaker])names[s.speaker]='화자 확인 필요 '+(++number);
+ return names;
+}
 
 // Participant corrections are retrieval examples, never model training or raw transcript replacement.
 export async function meetingCorrectionExamples(db,topic,current,input){
